@@ -539,3 +539,16 @@ test("stop: waits for a finalPoll in flight", async () => {
   assert.deepEqual(await s, { released: 0 });
   assert.equal(fq.items("prime")[0]!.inFlight, false);
 });
+
+test("deadline: a wake.after whose delay doesn't fit is declined too", async () => {
+  const fq = new FakeQueue();
+  const log: LogEvent[] = [];
+  const got: Delivery[] = [];
+  deadlineCom(fq, log, 60_000).onMessage((d) => got.push(d));
+  const wake = { reason: "retry" as const, cause: "s3" as const, attempt: 1, since: "2026-12-11T00:00:00.000Z" };
+  fq.push("com", JSON.stringify(makeEnvelope("wake.after", "prime", "com", { delay_s: 55, wake })));
+  fq.push("com", JSON.stringify(makeEnvelope("wake.after", "prime", "com", { delay_s: 15, wake })));
+  await advance(300);
+  assert.deepEqual(got.map((d) => (d.msg.body as { delay_s: number }).delay_s), [15]);
+  assert.equal(log.filter((e) => e.kind === "declined").length, 1);
+});

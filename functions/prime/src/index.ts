@@ -7,7 +7,9 @@
 // dependencies are built on the first invocation and reused for the life of
 // the execution environment.
 
+import { fromEnv } from "../../shared/src/aws-ports.ts";
 import { WorkerComms } from "../../shared/src/comms-worker.ts";
+import { makeEnvelope, type Envelope, type WakeAfterBody } from "../../shared/src/envelope.ts";
 import type { Comms } from "../../shared/src/comms.ts";
 import { S3ObjectStore } from "../../shared/src/s3-object-store.ts";
 import { makeSelfWake } from "../../shared/src/self-wake.ts";
@@ -23,12 +25,24 @@ export interface PrimeFactories {
   comms: () => Comms;
   store: (bucket: string) => ObjectStore;
   selfWake: (functionName: string) => (event: { reason: "continue" }) => Promise<void>;
+  scheduleRetry: () => (body: WakeAfterBody) => Promise<void>;
+}
+
+/** wake.after straight onto Com's queue, then wake Com. Prime's own queue is never read. */
+export function awsScheduleRetry(): (body: WakeAfterBody) => Promise<void> {
+  return async (body) => {
+    const { queue, wake } = fromEnv("prime");
+    await queue.send("com", makeEnvelope("wake.after", "prime", "com", body) as Envelope);
+    const r = await wake.wake("com");
+    if (r.kind === "error" || r.kind === "failed") throw new Error(`waking Com failed: ${r.kind} ${r.detail ?? ""}`);
+  };
 }
 
 export const awsFactories: PrimeFactories = {
   comms: () => new WorkerComms("prime"),
   store: (bucket) => new S3ObjectStore(bucket),
   selfWake: (fn) => makeSelfWake(fn),
+  scheduleRetry: () => awsScheduleRetry(),
 };
 
 const REQUIRED = ["BUCKET_NAME", "PRIME_FUNCTION_NAME"] as const;
@@ -43,6 +57,7 @@ export function primeDepsFromEnv(env: Record<string, string | undefined>, make: 
     store: make.store(env["BUCKET_NAME"]!.trim()),
     adapter,
     selfWake: make.selfWake(env["PRIME_FUNCTION_NAME"]!.trim()),
+    scheduleRetry: make.scheduleRetry(),
   };
 }
 

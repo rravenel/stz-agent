@@ -52,7 +52,13 @@ export async function route(deps: Deps, event: HttpEvent): Promise<HttpResponse>
     const q = parseEventsQuery(req.query);
     if (!q) return json(400, { error: "after must be an integer >= -1, limit a positive integer" });
     if (!deps.store) throw new Error("doorman: no log store");
-    return json(200, await listEvents(deps.store, q.after, q.limit, deps.log));
+    try {
+      return json(200, await listEvents(deps.store, q.after, q.limit, deps.log));
+    } catch (e) {
+      // The client shows an outage notice and keeps checking (#0034).
+      deps.log({ kind: "storage-unavailable", error: e instanceof Error ? e.name : "unknown" });
+      return json(503, { error: "storage unavailable" });
+    }
   }
   return json(404, { error: "not found" });
 }

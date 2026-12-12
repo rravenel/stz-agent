@@ -182,10 +182,16 @@ test("deadline path: a message that lands during the checkpoint is absorbed befo
   assert.deepEqual(w.primeQueue(), []);
 });
 
-test("a failed self-wake for released messages is tried again on the way out", async () => {
+test("a failed self-wake for released messages goes through Com's delayed wake instead (#0034)", async () => {
   let n = 0;
-  const w = new World({ wrapComms: releasesOnStop, deps: { selfWake: async () => { if (++n === 1) throw new Error("throttled"); } } });
+  const scheduled: unknown[] = [];
+  const w = new World({
+    wrapComms: releasesOnStop,
+    deps: { selfWake: async () => { n++; throw new Error("throttled"); }, scheduleRetry: async (b) => void scheduled.push(b) },
+  });
   w.say("hi", "u1");
   await assert.rejects(w.run(), /throttled/);
-  assert.equal(n, 2);
+  assert.equal(n, 1, "not retried in-process");
+  assert.equal(scheduled.length, 1);
+  assert.equal((scheduled[0] as { wake: { cause: string } }).wake.cause, "lambda");
 });

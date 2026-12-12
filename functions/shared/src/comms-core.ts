@@ -27,7 +27,8 @@ export interface WakeResult {
   detail?: string;
 }
 export interface WakePort {
-  wake(to: Endpoint): Promise<WakeResult>;
+  /** Invoke `to`. The payload defaults to {reason: "wake"}. */
+  wake(to: Endpoint, payload?: object): Promise<WakeResult>;
 }
 
 export type LogEvent =
@@ -47,7 +48,8 @@ export interface CommsOptions {
   tickMs: number;
   pollWaitSeconds: number;
   /**
-   * Com only (spec §6, protocol §8): an http.request whose timeout would end
+   * Com only (spec §6, protocol §8): an http.request whose timeout (or a
+   * wake.after whose delay) would end
    * after this epoch-ms is left unacked, unhandled and undeleted, so it
    * reappears for the next Com. Unset: every message is acked.
    */
@@ -320,7 +322,8 @@ export class CommsCore implements Comms {
       return;
     }
     const deadline = this.opts.acceptDeadlineAtMs;
-    if (msg.type === "http.request" && deadline !== undefined && Date.now() + msg.body.timeout_s * 1000 > deadline) {
+    const needS = msg.type === "http.request" ? msg.body.timeout_s : msg.type === "wake.after" ? msg.body.delay_s + 10 : undefined;
+    if (needS !== undefined && deadline !== undefined && Date.now() + needS * 1000 > deadline) {
       this.log({ kind: "declined", msg_id: msg.msg_id, reason: "deadline" });
       return; // not counted as arrived: finalPoll may still report empty
     }

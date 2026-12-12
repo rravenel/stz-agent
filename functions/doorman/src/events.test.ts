@@ -73,3 +73,12 @@ test("GET /events uses only the store (no comms, no invoker) and rejects bad aft
   assert.deepEqual(JSON.parse(ok.body), { events: [{ seq: 1 }], next_after: 1, more: false });
   assert.equal((await route(deps, ev("GET", "/events", { query: { after: "x" } }))).statusCode, 400);
 });
+
+test("GET /events: a storage failure is a 503 'storage unavailable', and only the error name is logged", async () => {
+  const logs: object[] = [];
+  const failing = { list: async () => { throw Object.assign(new Error(`secret detail ${TOKEN}`), { name: "ServiceUnavailable" }); }, getText: async () => "" };
+  const r = await route({ token: async () => TOKEN, store: failing, log: (o) => logs.push(o) }, ev("GET", "/events"));
+  assert.equal(r.statusCode, 503);
+  assert.deepEqual(JSON.parse(r.body), { error: "storage unavailable" });
+  assert.deepEqual(logs, [{ kind: "storage-unavailable", error: "ServiceUnavailable" }]);
+});

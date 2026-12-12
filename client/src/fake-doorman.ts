@@ -20,6 +20,8 @@ export class FakeDoorman {
   postDelayMs = 0;
   /** Pages for successive GET /events; past the end, an empty page. */
   pages: EventsPage[] = [];
+  /** Statuses for successive GET /events before any page is served (e.g. [503, 503]). */
+  eventStatuses: number[] = [];
   /** Called on a 202 POST /messages, e.g. to queue pages that use its msg_id. */
   onPost: ((msgId: string) => void) | null = null;
   private posts = 0;
@@ -64,6 +66,8 @@ export class FakeDoorman {
       return json(status, status === 202 ? { msg_id: msgId } : { error: "x" });
     }
     if (rec.method === "GET" && rec.path.startsWith("/events")) {
+      const failing = this.eventStatuses.shift();
+      if (failing !== undefined) return json(failing, { error: "storage unavailable" });
       return json(200, this.pages.shift() ?? { events: [], next_after: Number(new URL(rec.path, "http://x").searchParams.get("after")), more: false });
     }
     json(404, {});

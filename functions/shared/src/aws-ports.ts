@@ -52,13 +52,13 @@ export class LambdaWakePort implements WakePort {
     this.client = client ?? new LambdaClient({ maxAttempts: 1 });
   }
 
-  async wake(to: Endpoint): Promise<WakeResult> {
+  async wake(to: Endpoint, payload: object = { reason: "wake" }): Promise<WakeResult> {
     try {
       const r = await this.client.send(
         new InvokeCommand({
           FunctionName: this.names[to],
           InvocationType: "RequestResponse",
-          Payload: new TextEncoder().encode(JSON.stringify({ reason: "wake" })),
+          Payload: new TextEncoder().encode(JSON.stringify(payload)),
         }),
         { abortSignal: AbortSignal.timeout(this.callTimeoutMs) },
       );

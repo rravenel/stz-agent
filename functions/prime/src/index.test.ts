@@ -15,6 +15,7 @@ function fakes() {
       comms: (): Comms => { calls.push("comms"); return bus.connect("prime"); },
       store: (bucket: string) => { calls.push(`store ${bucket}`); return new MemoryStore(); },
       selfWake: (fn: string) => { calls.push(`selfWake ${fn}`); return async () => {}; },
+      scheduleRetry: () => async () => {},
     },
   };
 }
@@ -75,6 +76,7 @@ test("a full run through primeDepsFromEnv's wiring (fakes for AWS): one message 
     comms: () => bus.connect("prime"),
     store: () => store,
     selfWake: () => async () => {},
+    scheduleRetry: () => async () => {},
   });
   const h = createHandler({ ...deps, replOptions: { workspaceDir: `${process.env["TMPDIR"] ?? "/tmp"}/stz-index-${process.pid}` }, idleGraceMs: 5, staleWakeMs: 50, ackPollMs: 2 });
   const client = bus.connect("doorman");

@@ -46,7 +46,8 @@ async function main(): Promise<void> {
     if (line === "/quit") break;
     if (!line) continue;
     try {
-      const r = await runTurn(api, line, { print: (l) => console.log(l), after, tty });
+      const waitOrEnter = (ms: number) => rl.question("", { signal: AbortSignal.timeout(ms) }).then(() => {}, () => {});
+      const r = await runTurn(api, line, { print: (l) => console.log(l), after, tty, waitOrEnter });
       after = r.after;
       if (r.ended !== "end_turn") console.log(`· turn ended: ${r.ended}`);
     } catch (e) {

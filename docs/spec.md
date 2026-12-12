@@ -20,7 +20,7 @@ This is a demo of the architecture, not of agent features. When a choice comes u
 - Multiple concurrent sessions, multi-tenancy, real auth.
 - Streaming tokens to the client. Responses land in S3 whole before Prime sees them.
 - A tool catalog. The model gets one tool, the REPL, and writes scripts for everything else.
-- Crash recovery beyond "redo from the last checkpoint" (protocol §9E).
+- Crash recovery beyond "redo from the last checkpoint", plus a short back-off when a dependency is down (protocol §9E).
 
 ## 2. Components
 
@@ -195,7 +195,7 @@ When to checkpoint:
 
 **Inbound messages are deleted from SQS only after a checkpoint that includes their effects is durable** (protocol §6). This is what makes the checkpoint and the queue consistent:
 - **On a clean run**, every message processed in the run is deleted right after the final checkpoint.
-- **On a crash**, the undeleted messages reappear after the visibility timeout. The next Prime restores the last checkpoint and processes them again.
+- **On a crash**, Prime releases the undeleted messages (after it has stopped polling) and arranges the next wake: through Com after a back-off if S3, SQS or the self-wake failed, at once otherwise (protocol §9E). A hard kill skips this, and the messages reappear after the visibility timeout. Either way, the next Prime restores the last checkpoint and processes them again.
   - Work from the lost run is redone. Side effects may repeat: REPL file writes, duplicate requests to Com.
   - Responses for `request_id`s not in `pending_requests` are logged and dropped.
   - The log keeps the lost run's events, tagged with its `run`.
@@ -235,6 +235,8 @@ Prime returns from its handler only when **all** of these hold, checked in this 
 - Per-request default timeout: 10 min **[TBD: shorter, so Com's accept window is wider?]**
 - **Exit** when nothing is in flight, the unacked set is empty, and a final poll is empty (protocol §7.2).
 - **If Com dies, its in-flight requests die with it.** Prime fails them on restore (§5.4).
+- **Model calls are retried** on 408, 429, 5xx or a network error, after 15, 30 and 60 s, while the request's timeout allows. Prime sleeps meanwhile. REPL fetches are never retried: the script sees `res.status`.
+- **`wake.after`** (protocol §3, §9E): Com holds the delay at 128 MB, so Prime pays nothing to wait for a dependency to come back.
 
 ## 7. Doorman and API
 
@@ -242,12 +244,13 @@ Prime returns from its handler only when **all** of these hold, checked in this 
 |---|---|---|
 | `POST` | `/messages` | Body `{msg_id, text}`, where the **client generates `msg_id`**. Text `/clear` is a clear. Doorman sends `user.message` to `prime-messages` and runs the delivery monitor for up to ~20 s. Returns `202` on ack, or `503` if no ack arrived; the client then retries with the same `msg_id`. |
 | `POST` | `/wake` | **Pre-wake.** Doorman sync-wakes Prime with `{reason: "prewake"}` and returns `202` immediately. It sends no message and waits for no ack. The client calls this when the user opens it. Prime pays its **Lambda cold start** (init + WASM compile), takes the stale-wake path, and exits in about 1 s. The environment then stays warm, so the user's real messages get warm starts. |
-| `GET` | `/events?after=<seq>` | Lists and reads `log/` objects after `seq`. **Never wakes Prime.** |
+| `GET` | `/events?after=<seq>` | Lists and reads `log/` objects after `seq`. **Never wakes Prime.** Returns `503 {"error": "storage unavailable"}` when S3 fails. |
 
 - Doorman is single-instance with its own ack queue (`doorman-messages`), which makes it symmetric with Prime and Com. It deletes every message it reads, including stale acks from earlier requests.
 - **Doorman only blocks while it waits for Prime's ack.** If Prime is awake, that's under a second. If Prime is asleep, it's one wake plus Prime's cold init. It is *not* the restore, because Prime acks before restoring.
 - **The demo client is sequential.** It never issues a `GET` while a `POST` is outstanding, so a single-instance Doorman doesn't throttle it. After a `202`, it polls `GET /events` every 1–2 s until the turn ends. A concurrent client is possible later; see open-questions for the reader-Lambda option.
-- Auth: a static bearer token in an environment variable.
+- Auth: a bearer token generated into Secrets Manager at deploy time; only Doorman can read it (#0032).
+- **Outage:** when `GET /events` fails with a 5xx or the network, the client tells the user the message is queued, checks every 60 s (Enter checks now), then sends `POST /wake` and carries on with the turn (#0034).
 - Client: a small TS CLI REPL (`client/`).
 
 ## 8. Demo and test tooling

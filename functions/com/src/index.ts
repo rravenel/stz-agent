@@ -1,6 +1,7 @@
 // Com's Lambda entry point (spec §6). Starts the comms worker first, with
 // the accept deadline, runs ComCore until idle or the deadline, then stops.
 
+import { LambdaWakePort } from "../../shared/src/aws-ports.ts";
 import { WorkerComms } from "../../shared/src/comms-worker.ts";
 import { ComCore } from "./com.ts";
 import { cachedSecrets } from "./auth.ts";
@@ -53,6 +54,8 @@ export async function handler(event: WakeEvent = {}, context?: LambdaContext): P
   const secrets = cachedSecrets(() => loadModelSecret(arn));
   const store = new S3Store(bucket);
   const seen = new Set<string>();
+  const primeName = process.env["PRIME_FUNCTION_NAME"] ?? "";
+  const waker = new LambdaWakePort({ doorman: "", prime: primeName, com: "" });
   const runOnce = async (): Promise<PassResult> => {
     const comms = new WorkerComms("com", {
       comms: { acceptDeadlineAtMs: acceptDeadline(now, remaining) },
@@ -66,6 +69,7 @@ export async function handler(event: WakeEvent = {}, context?: LambdaContext): P
       store,
       secrets,
       seen,
+      wakePrime: (payload) => waker.wake("prime", payload),
       fetch: globalThis.fetch,
       sleep: abortableSleep,
       now: Date.now,

@@ -79,3 +79,16 @@ test("parseEnvelope rejects bad shapes without throwing", () => {
     assert.equal(r.ok, false, `${name} should be rejected`);
   }
 });
+
+test("wake.after: round-trips; bad delay, cause or attempt is rejected", () => {
+  const ok = makeEnvelope("wake.after", "prime", "com", { delay_s: 15, wake: { reason: "retry" as const, cause: "s3" as const, attempt: 1, since: "2026-12-11T00:00:00.000Z" } });
+  assert.deepEqual(parseEnvelope(JSON.stringify(ok)), { ok: true, value: ok });
+  const bad = (body: unknown) => parseEnvelope({ ...ok, body });
+  for (const b of [
+    { delay_s: -1, wake: ok.body.wake },
+    { delay_s: 15, wake: { ...ok.body.wake, cause: "disk" } },
+    { delay_s: 15, wake: { ...ok.body.wake, attempt: 0 } },
+    { delay_s: 15, wake: { ...ok.body.wake, reason: "wake" } },
+    { delay_s: 15, wake: { ...ok.body.wake, since: "never" } },
+  ]) assert.equal(bad(b).ok, false, JSON.stringify(b));
+});

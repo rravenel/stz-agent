@@ -85,6 +85,8 @@ class StzAgentStack(Stack):
                 self,
                 "PrimeMessages",
                 visibility_timeout=Duration.minutes(15),
+                # The SQS maximum: during a long outage a message waits for the client's retry (#0034).
+                retention_period=Duration.days(14),
                 dead_letter_queue=dlq("PrimeMessages"),
             ),
             "com": sqs.Queue(

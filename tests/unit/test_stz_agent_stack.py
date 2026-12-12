@@ -100,15 +100,23 @@ def test_queues(template):
     )
     template.has_resource_properties(
         "AWS::SQS::Queue",
-        {"VisibilityTimeout": 900, "RedrivePolicy": Match.object_like({"maxReceiveCount": 5})},
+        {
+            "VisibilityTimeout": 900,
+            "MessageRetentionPeriod": 14 * 24 * 3600,
+            "RedrivePolicy": Match.object_like({"maxReceiveCount": 5}),
+        },
     )
     template.has_resource_properties(
         "AWS::SQS::Queue",
         {"VisibilityTimeout": 30, "RedrivePolicy": Match.object_like({"maxReceiveCount": 5})},
     )
-    dlqs = template.find_resources(
-        "AWS::SQS::Queue", {"Properties": {"MessageRetentionPeriod": 14 * 24 * 3600}}
-    )
+    dlqs = {
+        i: q
+        for i, q in template.find_resources(
+            "AWS::SQS::Queue", {"Properties": {"MessageRetentionPeriod": 14 * 24 * 3600}}
+        ).items()
+        if "RedrivePolicy" not in q["Properties"]
+    }
     assert len(dlqs) == 2
     template.resource_count_is("AWS::SQS::Queue", 5)
 

@@ -49,6 +49,28 @@ test("(d)(g)(j) polls through a tool call to the final response, follows `more`,
   assert.deepEqual(s.lines, ["you: hi", "→ repl(1+1)", "← 2", "done"]);
 });
 
+test("outage: a 5xx on /events shows a notice, checks every minute (or on Enter), then wakes Prime and finishes the turn", async () => {
+  const s = await setup();
+  const waits: number[] = [];
+  fake.onPost = (id) => {
+    fake.eventStatuses = [503, 502, 503];
+    fake.pages = [{ events: [ev(5, "user.message", { msg_id: id, body: { text: "hi" } }), ev(6, "model.response", { body: { content: [text] } })], next_after: 6, more: false }];
+  };
+  const r = await runTurn(s.api, "hi", { print: s.print, sleep: s.sleep, after: 4, waitOrEnter: async (ms) => void waits.push(ms) });
+  assert.deepEqual(r, { after: 6, ended: "end_turn" });
+  assert.deepEqual(waits, [60_000, 60_000, 60_000]);
+  assert.match(s.lines[0]!, /^! The agent's storage is unavailable \(GET \/events → 503\)/);
+  assert.match(s.lines[1]!, /queued and will run when it's back\. Checking every 60 s; press Enter to check now\./);
+  assert.ok(s.lines.includes("· storage is back; waking the agent"));
+  assert.equal(fake.requests.filter((q) => q.method === "POST" && q.path === "/wake").length, 1);
+});
+
+test("outage: a 4xx on /events is not an outage", async () => {
+  const s = await setup();
+  fake.onPost = () => void (fake.eventStatuses = [401]);
+  await assert.rejects(runTurn(s.api, "hi", { print: s.print, sleep: s.sleep, waitOrEnter: async () => assert.fail("no outage wait") }), /401/);
+});
+
 test("(e) an error at model.response ends the turn", async () => {
   const s = await setup();
   fake.onPost = (id) => {

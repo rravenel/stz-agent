@@ -50,6 +50,7 @@ Every SQS message body has this shape:
 - `http.request`: `{request_id, method, url, headers, body_ref?, auth: "none"|"anthropic"|"openai"|"bedrock"|"mock", timeout_s, purpose: "model"|"repl"}`
 - `http.response`: `{request_id, ok, status?, headers?, body_ref?, bytes?, elapsed_ms, error?}`
 - `ack`: `{acked_msg_id}`
+- `wake.after` (Prime → Com): `{delay_s, wake: {reason: "retry", cause: "s3"|"sqs"|"lambda", attempt, since}}`. Com acks and deletes it, waits `delay_s`, then invokes Prime with `wake` as the payload. Nothing goes to Prime's queue (§9E).
 
 Bodies always go in S3. SQS messages carry IDs and S3 keys only.
 
@@ -81,7 +82,7 @@ Prime can't sync-wake itself, because its own running instance makes the call re
 - Lambda holds a throttled async event and retries it internally, so the event runs as soon as this instance has exited.
 - Set the function's event-invoke config to `MaximumEventAgeInSeconds = 60` and `MaximumRetryAttempts = 0`, so a self-wake that can't land within 60 s expires instead of lingering.
 
-This is the only place we use async invoke.
+This is the only place we use async invoke. If the self-wake fails, Prime falls back to a `wake.after` through Com (§9E).
 
 ## 5. Sender: the delivery monitor
 
@@ -156,7 +157,8 @@ On Lambda, the comms worker starts **first**, before Prime restores its state, s
 Com may exit when:
 1. no requests are in flight;
 2. its unacked set is empty: every `http.response` has been acked by Prime;
-3. a final poll of its message queue comes back empty.
+3. a final poll of its message queue comes back empty;
+4. no `wake.after` delay is still running (it counts as in-flight work). Com declines a `wake.after` whose delay wouldn't end before its accept deadline, like an `http.request` (§8).
 
 ### 7.3 Prime exit
 
@@ -205,12 +207,14 @@ The race costs one `WAKE_ACK_TIMEOUT` of latency. No message is lost.
 2. No ack arrives, so the sender wakes again every `WAKE_ACK_TIMEOUT` and logs each attempt.
 3. The messages wait in `prime-messages` until a fix is deployed (or they reach the DLQ).
 
-**E. Prime crashes mid-run.**
-1. Messages it received since the last checkpoint were never deleted, so they reappear after the 15-min visibility timeout.
-2. Nothing wakes Prime automatically. The next user message, or Com response, does.
-3. The new Prime restores the last checkpoint and redoes the work. Side effects of the lost run may repeat, and responses to request IDs it doesn't know are dropped.
+**E. Prime fails mid-run.** In every case Prime first stops polling, then releases the messages it received since the last checkpoint (visibility 0), so this run can't receive them back. The next Prime restores the last checkpoint and redoes the work. Side effects of the lost run may repeat, and responses to request IDs it doesn't know are dropped. What wakes the next Prime depends on the failure:
 
-This is acceptable for a PoC.
+1. **A dependency is down** (an S3 call, an SQS delete or the self-wake failed). Prime never waits in-process. It sends `wake.after` straight to Com's queue and sync-wakes Com, without its own comms worker. Com waits 15, 30, then 60 s between retries.
+   - A retry wake with `cause: "s3"` writes and reads back `health/prime` **before** Prime reads its queue. If that fails, Prime schedules the next retry and exits. An ongoing outage therefore never uses up the messages' receive count (maxReceiveCount 5).
+   - When the check passes, or for the other causes, Prime carries on like a continuation.
+   - After the third retry fails, Prime gives up. The messages stay in `prime-messages` (retention 14 days). The client, which sees `GET /events` fail with `503`, tells the user, checks every 60 s (or on Enter), and sends `POST /wake` once storage is back.
+2. **Anything else** (a bug): Prime self-wakes at once. A message that keeps crashing Prime reaches the DLQ after 5 receives; nothing reads the DLQ automatically.
+3. **A hard kill** (Lambda timeout, out of memory) skips all of this. The messages reappear after the 15-min visibility timeout, and the next wake processes them.
 
 ## 10. Sequence: one turn with a slow model call
 

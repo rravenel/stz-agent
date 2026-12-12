@@ -40,6 +40,26 @@ export interface HttpResponseBody {
   error?: string;
 }
 
+/** Why Prime asked to be woken later, and how far along the back-off it is (#0034). */
+export type FailureCause = "s3" | "sqs" | "lambda";
+export const FAILURE_CAUSES: readonly FailureCause[] = ["s3", "sqs", "lambda"];
+
+/** The payload Com invokes Prime with when a wake.after delay ends. */
+export interface RetryWake {
+  reason: "retry";
+  cause: FailureCause;
+  /** 1 for the first retry. */
+  attempt: number;
+  /** When the first failure of this chain happened (ISO). */
+  since: string;
+}
+
+/** Prime → Com: invoke Prime with `wake` after `delay_s` seconds. */
+export interface WakeAfterBody {
+  delay_s: number;
+  wake: RetryWake;
+}
+
 export interface AckBody {
   acked_msg_id: string;
 }
@@ -49,10 +69,11 @@ export interface BodyByType {
   "http.request": HttpRequestBody;
   "http.response": HttpResponseBody;
   ack: AckBody;
+  "wake.after": WakeAfterBody;
 }
 
 export type MessageType = keyof BodyByType;
-export const MESSAGE_TYPES: readonly MessageType[] = ["user.message", "http.request", "http.response", "ack"];
+export const MESSAGE_TYPES: readonly MessageType[] = ["user.message", "http.request", "http.response", "ack", "wake.after"];
 
 interface EnvelopeOf<T extends MessageType> {
   v: typeof ENVELOPE_VERSION;
@@ -166,5 +187,14 @@ function bodyError(type: MessageType, b: unknown): string | null {
       return null;
     case "ack":
       return str("acked_msg_id") ? null : "acked_msg_id is required";
+    case "wake.after": {
+      if (!num("delay_s") || (b["delay_s"] as number) < 0) return "delay_s must be a non-negative number";
+      const w = b["wake"];
+      if (!isRecord(w) || w["reason"] !== "retry") return "wake.reason must be retry";
+      if (!FAILURE_CAUSES.includes(w["cause"] as FailureCause)) return `bad wake.cause ${String(w["cause"])}`;
+      if (typeof w["attempt"] !== "number" || !Number.isInteger(w["attempt"]) || w["attempt"] < 1) return "wake.attempt must be a positive integer";
+      if (!isNonEmptyString(w["since"]) || Number.isNaN(Date.parse(w["since"]))) return "bad wake.since";
+      return null;
+    }
   }
 }

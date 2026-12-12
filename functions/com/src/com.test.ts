@@ -184,3 +184,92 @@ test("run(): near the run deadline, aborts in-flight work and exits", async () =
   assert.ok(s.logs.some((l) => l["kind"] === "exit_deadline"));
 });
 
+
+// ---- #0034: delayed wakes and model-call retries ------------------------
+
+const retryWake = { reason: "retry" as const, cause: "s3" as const, attempt: 1, since: "2026-12-11T00:00:00.000Z" };
+
+test("wake.after: Com holds the delay, then invokes Prime with the payload; it stays busy meanwhile", async () => {
+  const woke: object[] = [];
+  const s = setup({ wakePrime: async (p) => (woke.push(p), { kind: "started" }) });
+  s.prime.send("com", "wake.after", { delay_s: 0.05, wake: retryWake });
+  await until(() => s.core.inFlightCount === 1);
+  assert.deepEqual(woke, []);
+  await until(() => woke.length === 1);
+  assert.deepEqual(woke, [retryWake]);
+  assert.equal(s.core.inFlightCount, 0);
+  assert.equal(s.responses.length, 0, "no message for Prime's queue");
+});
+
+test("wake.after: an invoke error is retried; 'running' counts as done", async () => {
+  const kinds = ["error", "running"] as const;
+  let n = 0;
+  const s = setup({ wakePrime: async () => ({ kind: kinds[n++]! }) });
+  s.prime.send("com", "wake.after", { delay_s: 0, wake: retryWake });
+  await until(() => s.logs.filter((l) => l["kind"] === "wake_after_sent").length === 2, 5000);
+  await new Promise((r) => setTimeout(r, 50));
+  assert.equal(n, 2);
+});
+
+test("wake.after: the run deadline aborts the wait; nothing is invoked", async () => {
+  const woke: object[] = [];
+  const s = setup({ runEndsAtMs: Date.now() + 10_050, wakePrime: async (p) => (woke.push(p), { kind: "started" }) });
+  s.prime.send("com", "wake.after", { delay_s: 60, wake: retryWake });
+  await until(() => s.core.inFlightCount === 1);
+  assert.equal(await s.core.run(), "deadline");
+  await until(() => s.logs.some((l) => l["kind"] === "wake_after_aborted"));
+  assert.deepEqual(woke, []);
+});
+
+function statuses(...codes: (number | "network")[]) {
+  const seen: string[] = [];
+  const f = (async (url: string) => {
+    const c = codes[Math.min(seen.length, codes.length - 1)]!;
+    seen.push(url);
+    if (c === "network") throw new TypeError("fetch failed");
+    return new Response(`r${seen.length}`, { status: c });
+  }) as typeof fetch;
+  return { f, seen };
+}
+
+test("model call: 503 and a network error are retried after the back-off, then succeed", async () => {
+  const { f, seen } = statuses(503, "network", 200);
+  const s = setup({ fetch: f, modelRetryDelaysMs: [10, 20, 30] });
+  s.prime.send("com", "http.request", req({ purpose: "model" }));
+  await until(() => s.responses.length === 1);
+  assert.equal(seen.length, 3);
+  assert.equal(s.responses[0]!.ok, true);
+  assert.equal(s.store.objects.get("bodies/req-1.res"), "r3");
+  assert.deepEqual(s.logs.filter((l) => l["kind"] === "model_retry").map((l) => [l["attempt"], l["delay_ms"]]), [[1, 10], [2, 20]]);
+});
+
+test("model call: gives up after the last back-off with the last status", async () => {
+  const { f, seen } = statuses(429);
+  const s = setup({ fetch: f, modelRetryDelaysMs: [5, 5, 5] });
+  s.prime.send("com", "http.request", req({ purpose: "model" }));
+  await until(() => s.responses.length === 1);
+  assert.equal(seen.length, 4, "1 try + 3 retries");
+  assert.deepEqual([s.responses[0]!.ok, s.responses[0]!.status], [false, 429]);
+});
+
+test("model call: a 400 is not retried; a retry that wouldn't fit the timeout is skipped", async () => {
+  const a = statuses(400);
+  const s1 = setup({ fetch: a.f, modelRetryDelaysMs: [5] });
+  s1.prime.send("com", "http.request", req({ purpose: "model" }));
+  await until(() => s1.responses.length === 1);
+  assert.equal(a.seen.length, 1);
+  const b = statuses(503);
+  const s2 = setup({ fetch: b.f, modelRetryDelaysMs: [60_000] });
+  s2.prime.send("com", "http.request", req({ purpose: "model", timeout_s: 10 }));
+  await until(() => s2.responses.length === 1);
+  assert.equal(b.seen.length, 1);
+});
+
+test("REPL fetch: a 503 is never retried (the script sees res.status)", async () => {
+  const { f, seen } = statuses(503);
+  const s = setup({ fetch: f, modelRetryDelaysMs: [5, 5, 5] });
+  s.prime.send("com", "http.request", req({ purpose: "repl" }));
+  await until(() => s.responses.length === 1);
+  assert.equal(seen.length, 1);
+  assert.equal(s.responses[0]!.status, 503);
+});

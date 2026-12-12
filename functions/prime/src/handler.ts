@@ -4,7 +4,10 @@
 
 import { randomUUID } from "node:crypto";
 import type { Comms, Delivery, StopResult } from "../../shared/src/comms.ts";
+import type { FailureCause, RetryWake, WakeAfterBody } from "../../shared/src/envelope.ts";
+import { retryDelay } from "../../shared/src/retry.ts";
 import { markSeen } from "../../shared/src/state.ts";
+import { dependencyOf, probeStore, tagged, taggedStore } from "./dependency.ts";
 import { loadCheckpoint, peekState, saveCheckpoint } from "./checkpoint.ts";
 import { LogWriter } from "./log.ts";
 import { Harness } from "./loop.ts";
@@ -21,6 +24,10 @@ export const ACK_POLL_MS = 50;
 
 export interface WakeEvent {
   reason?: string;
+  /** Set on a retry wake from Com (#0034). */
+  cause?: FailureCause;
+  attempt?: number;
+  since?: string;
 }
 
 export interface PrimeDeps {
@@ -30,6 +37,8 @@ export interface PrimeDeps {
   adapter: ModelAdapter;
   /** Async self-invoke (`InvocationType: "Event"`) for the continuation (protocol §4.2). */
   selfWake?: (event: { reason: "continue" }) => Promise<void>;
+  /** Ask Com to wake Prime later (wake.after, #0034): sent and Com woken, without Prime's comms worker. */
+  scheduleRetry?: (body: WakeAfterBody) => Promise<void>;
   replOptions?: Omit<ReplOptions, "onFetch">;
   system?: string;
   maxTokens?: number;
@@ -45,7 +54,7 @@ export interface PrimeDeps {
   now?: () => Date;
 }
 
-export type ExitReason = "idle" | "deadline" | "stale_wake";
+export type ExitReason = "idle" | "deadline" | "stale_wake" | "retry_wait";
 
 export interface RunSummary {
   run: string;
@@ -53,7 +62,8 @@ export interface RunSummary {
   restored: boolean;
   processed: number;
   duplicates: number;
-  checkpoint: number;
+  /** null when the run never read state (a retry wake whose S3 check failed). */
+  checkpoint: number | null;
 }
 
 const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
@@ -87,7 +97,7 @@ class RunComms implements Comms {
   }
   /** Receipts are per queue, not per consumer: a restarted worker can delete an earlier one's messages. */
   deleteMessage(receipt: string): Promise<void> {
-    return this.cur.deleteMessage(receipt);
+    return tagged("sqs", () => this.cur.deleteMessage(receipt));
   }
   unackedCount(): number {
     return this.cur.unackedCount();
@@ -123,12 +133,44 @@ export function createHandler(deps: PrimeDeps) {
   const hardStopMs = deps.hardStopMs ?? HARD_STOP_MS;
   const ackPollMs = deps.ackPollMs ?? ACK_POLL_MS;
 
+  const store = taggedStore(deps.store);
+  const report = (o: Record<string, unknown>) => console.log(JSON.stringify({ prime: o }));
+
   return async function handler(event: WakeEvent = {}, context: { awsRequestId?: string } = {}): Promise<RunSummary> {
     const run = context.awsRequestId ?? randomUUID();
     const now = deps.now ?? (() => new Date());
     const startedAt = now().getTime();
     const elapsed = () => now().getTime() - startedAt;
-    const isContinue = event.reason === "continue";
+    const isRetry = event.reason === "retry";
+    // A retry wake carries on like a continuation: work may be waiting in state, not only in the queue.
+    const isContinue = event.reason === "continue" || isRetry;
+
+    /**
+     * After a dependency failure (#0034): ask Com to wake us after the next
+     * back-off delay, or give up when the chain is done; the client then
+     * retries once S3 is back. Prime never waits in-process.
+     */
+    const scheduleNext = async (cause: FailureCause): Promise<void> => {
+      const chained = isRetry && event.cause !== undefined;
+      const attempt = (chained ? (event.attempt ?? 0) : 0) + 1;
+      const since = (chained ? event.since : undefined) ?? now().toISOString();
+      const delay = retryDelay(attempt);
+      if (delay === null) return report({ kind: "retry_gave_up", cause, attempts: attempt - 1, since });
+      if (!deps.scheduleRetry) throw new Error("dependency failure but no scheduleRetry is configured");
+      const wake: RetryWake = { reason: "retry", cause, attempt, since };
+      await deps.scheduleRetry({ delay_s: delay, wake });
+      report({ kind: "retry_scheduled", delay_s: delay, ...wake });
+    };
+
+    // 0. A retry wake after S3 failed: check S3 before touching the queue, so
+    // an ongoing outage never uses up the messages' receive count (#0034).
+    if (isRetry && event.cause === "s3") {
+      const ok = await probeStore(store, now()).then(() => true, (e: unknown) => (report({ kind: "s3_check_failed", error: String(e) }), false));
+      if (!ok) {
+        await scheduleNext("s3");
+        return { run, exit: "retry_wait", restored: false, processed: 0, duplicates: 0, checkpoint: null };
+      }
+    }
 
     // 1–2. Comms worker first: acks flow before (and during) the restore.
     const comms = new RunComms(deps.comms);
@@ -138,7 +180,7 @@ export function createHandler(deps: PrimeDeps) {
     let woke = false;
     const selfWake = async () => {
       if (!deps.selfWake) throw new Error("messages or work left for a next run but no selfWake is configured");
-      await deps.selfWake({ reason: "continue" });
+      await tagged("lambda", () => deps.selfWake!({ reason: "continue" }));
       woke = true;
     };
     /** Released messages were acked, so nobody else will wake Prime for them (#0029). */
@@ -157,8 +199,8 @@ export function createHandler(deps: PrimeDeps) {
         if (inbox.length === 0) await comms.stop();
         if (inbox.length > 0) comms.restart();
         else {
-          const peek = await peekState(deps.store);
-          const log = new LogWriter(deps.store, run, peek, now);
+          const peek = await peekState(store);
+          const log = new LogWriter(store, run, peek, now);
           await log.lifecycle("stale_wake", { reason: event.reason ?? null, waited_ms: staleWakeMs });
           await wakeIfReleased();
           return { run, exit: "stale_wake", restored: false, processed: 0, duplicates: 0, checkpoint: peek.n };
@@ -167,11 +209,11 @@ export function createHandler(deps: PrimeDeps) {
 
       // 4. Restore.
       const outbox: FetchRequest[] = [];
-      const { state, repl, restored, workspace, workspaceSkipped } = await loadCheckpoint(deps.store, {
+      const { state, repl, restored, workspace, workspaceSkipped } = await loadCheckpoint(store, {
         ...deps.replOptions,
         onFetch: (r) => outbox.push(r),
       });
-      const log = new LogWriter(deps.store, run, state, now);
+      const log = new LogWriter(store, run, state, now);
       await log.lifecycle("start", { reason: event.reason ?? null });
       if (restored) {
         await log.lifecycle("restore", {
@@ -181,7 +223,7 @@ export function createHandler(deps: PrimeDeps) {
         });
       }
 
-      const proxy = new Proxy(deps.store, comms, log, state, now);
+      const proxy = new Proxy(store, comms, log, state, now);
       const harness = new Harness({
         state, repl, outbox, adapter: deps.adapter, proxy, log, run,
         ...(deps.system !== undefined ? { system: deps.system } : {}),
@@ -243,7 +285,7 @@ export function createHandler(deps: PrimeDeps) {
         }
         if (backToIdle) continue;
         // Steps 4–5: checkpoint durable, then delete what it covers.
-        await saveCheckpoint(deps.store, state, repl, log, workspace);
+        await saveCheckpoint(store, state, repl, log, workspace);
         for (const r of held.splice(0)) await comms.deleteMessage(r);
 
         // Exit (#0029): stop the worker, then make sure its last poll left nothing.
@@ -272,9 +314,17 @@ export function createHandler(deps: PrimeDeps) {
         }
       }
     } catch (e) {
-      // The crash path: stop() makes what this run received visible again. The
-      // queue's maxReceiveCount bounds the retries. Never mask the real error.
-      await wakeIfReleased().catch((e2: unknown) => console.error(JSON.stringify({ kind: "wake-failed", error: String(e2) })));
+      // The crash path: stop() makes what this run received visible again
+      // (polling stops first, so this run can't receive them back). Never mask the real error.
+      const cause = dependencyOf(e);
+      if (cause) {
+        // A dependency is down: release, then let Com wake us after a back-off (#0034).
+        await comms.stop().catch(() => {});
+        await scheduleNext(cause).catch((e2: unknown) => report({ kind: "retry_schedule_failed", cause, error: String(e2) }));
+      } else {
+        // A bug: the queue's maxReceiveCount bounds the retries.
+        await wakeIfReleased().catch((e2: unknown) => console.error(JSON.stringify({ kind: "wake-failed", error: String(e2) })));
+      }
       throw e;
     } finally {
       await comms.stop();
