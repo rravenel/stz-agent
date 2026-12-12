@@ -2,7 +2,7 @@ import { afterEach, test } from "node:test";
 import assert from "node:assert/strict";
 import { Api } from "./api.ts";
 import { ev, FakeDoorman } from "./fake-doorman.ts";
-import { isEndOfTurn, runTurn } from "./turn.ts";
+import { isEndOfTurn, isOutage, runTurn } from "./turn.ts";
 import { tail } from "./cli.ts";
 
 let fake: FakeDoorman;
@@ -63,6 +63,22 @@ test("outage: a 5xx on /events shows a notice, checks every minute (or on Enter)
   assert.match(s.lines[1]!, /queued and will run when it's back\. Checking every 60 s; press Enter to check now\./);
   assert.ok(s.lines.includes("· storage is back; waking the agent"));
   assert.equal(fake.requests.filter((q) => q.method === "POST" && q.path === "/wake").length, 1);
+});
+
+test("outage: time spent in the outage doesn't count against the turn's timeout", async () => {
+  const s = await setup();
+  let clock = 0;
+  fake.onPost = (id) => {
+    fake.eventStatuses = [503];
+    fake.pages = [{ events: [ev(5, "user.message", { msg_id: id, body: { text: "hi" } }), ev(6, "model.response", { body: { content: [text] } })], next_after: 6, more: false }];
+  };
+  const r = await runTurn(s.api, "hi", { print: s.print, sleep: s.sleep, after: 4, now: () => clock, timeoutMs: 1000, waitOrEnter: async (ms) => void (clock += ms) });
+  assert.deepEqual(r, { after: 6, ended: "end_turn" });
+});
+
+test("outage: a JSON or programming error is not an outage", () => {
+  assert.equal(isOutage(new SyntaxError("Unexpected token")), false);
+  assert.equal(isOutage(new TypeError("fetch failed")), true);
 });
 
 test("outage: a 4xx on /events is not an outage", async () => {

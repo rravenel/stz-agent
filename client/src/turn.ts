@@ -32,9 +32,10 @@ export interface TurnOptions {
 
 export const OUTAGE_POLL_MS = 60_000;
 
-/** Doorman or its storage is down (5xx) or unreachable, as opposed to a bad request. */
+/** Doorman or its storage is down (5xx) or unreachable (fetch's TypeError), as opposed to a bad request or a bug. */
 export function isOutage(e: unknown): boolean {
-  return !(e instanceof ApiError) || e.status === null || e.status >= 500;
+  if (e instanceof ApiError) return e.status === null || e.status >= 500;
+  return e instanceof TypeError && /fetch failed|network/i.test(e.message);
 }
 
 /**

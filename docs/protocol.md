@@ -50,7 +50,7 @@ Every SQS message body has this shape:
 - `http.request`: `{request_id, method, url, headers, body_ref?, auth: "none"|"anthropic"|"openai"|"bedrock"|"mock", timeout_s, purpose: "model"|"repl"}`
 - `http.response`: `{request_id, ok, status?, headers?, body_ref?, bytes?, elapsed_ms, error?}`
 - `ack`: `{acked_msg_id}`
-- `wake.after` (Prime → Com): `{delay_s, wake: {reason: "retry", cause: "s3"|"sqs"|"lambda", attempt, since}}`. Com acks and deletes it, waits `delay_s`, then invokes Prime with `wake` as the payload. Nothing goes to Prime's queue (§9E).
+- `wake.after` (Prime → Com): `{delay_s, wake: {reason: "retry", cause: "s3"|"sqs"|"lambda", attempt, since}}`. Com acks it (the ack lands in Prime's queue, where the next run deletes it), deletes it, waits `delay_s`, then invokes Prime with `wake` as the payload. No response is sent (§9E).
 
 Bodies always go in S3. SQS messages carry IDs and S3 keys only.
 
@@ -210,7 +210,8 @@ The race costs one `WAKE_ACK_TIMEOUT` of latency. No message is lost.
 **E. Prime fails mid-run.** In every case Prime first stops polling, then releases the messages it received since the last checkpoint (visibility 0), so this run can't receive them back. The next Prime restores the last checkpoint and redoes the work. Side effects of the lost run may repeat, and responses to request IDs it doesn't know are dropped. What wakes the next Prime depends on the failure:
 
 1. **A dependency is down** (an S3 call, an SQS delete or the self-wake failed). Prime never waits in-process. It sends `wake.after` straight to Com's queue and sync-wakes Com, without its own comms worker. Com waits 15, 30, then 60 s between retries.
-   - A retry wake with `cause: "s3"` writes and reads back `health/prime` **before** Prime reads its queue. If that fails, Prime schedules the next retry and exits. An ongoing outage therefore never uses up the messages' receive count (maxReceiveCount 5).
+   - Only failures that look like an outage back off: a 5xx, throttling or a network error. A 4xx such as `AccessDenied` is treated as a bug (case 2).
+   - Every retry wake writes and reads back `health/prime` **before** Prime reads its queue. If that fails, Prime schedules the next retry and exits. An ongoing outage therefore never uses up the messages' receive count (maxReceiveCount 5).
    - When the check passes, or for the other causes, Prime carries on like a continuation.
    - After the third retry fails, Prime gives up. The messages stay in `prime-messages` (retention 14 days). The client, which sees `GET /events` fail with `503`, tells the user, checks every 60 s (or on Enter), and sends `POST /wake` once storage is back.
 2. **Anything else** (a bug): Prime self-wakes at once. A message that keeps crashing Prime reaches the DLQ after 5 receives; nothing reads the DLQ automatically.

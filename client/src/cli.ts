@@ -46,7 +46,12 @@ async function main(): Promise<void> {
     if (line === "/quit") break;
     if (!line) continue;
     try {
-      const waitOrEnter = (ms: number) => rl.question("", { signal: AbortSignal.timeout(ms) }).then(() => {}, () => {});
+      // Enter checks now. The timer is a normal (ref'd) one, so a closed stdin can't let the process exit mid-wait.
+      const waitOrEnter = (ms: number) => {
+        const ac = new AbortController();
+        const timer = new Promise<void>((r) => setTimeout(() => (ac.abort(), r()), ms));
+        return Promise.race([rl.question("", { signal: ac.signal }).then(() => ac.abort(), () => {}), timer]);
+      };
       const r = await runTurn(api, line, { print: (l) => console.log(l), after, tty, waitOrEnter });
       after = r.after;
       if (r.ended !== "end_turn") console.log(`· turn ended: ${r.ended}`);

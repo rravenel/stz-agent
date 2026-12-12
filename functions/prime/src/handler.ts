@@ -162,12 +162,13 @@ export function createHandler(deps: PrimeDeps) {
       report({ kind: "retry_scheduled", delay_s: delay, ...wake });
     };
 
-    // 0. A retry wake after S3 failed: check S3 before touching the queue, so
-    // an ongoing outage never uses up the messages' receive count (#0034).
-    if (isRetry && event.cause === "s3") {
+    // 0. A retry wake: check S3 before touching the queue, so an ongoing
+    // outage never uses up the messages' receive count (#0034). Whatever
+    // the original cause, a run can't do anything without S3.
+    if (isRetry && event.cause !== undefined) {
       const ok = await probeStore(store, now()).then(() => true, (e: unknown) => (report({ kind: "s3_check_failed", error: String(e) }), false));
       if (!ok) {
-        await scheduleNext("s3");
+        await scheduleNext(event.cause);
         return { run, exit: "retry_wait", restored: false, processed: 0, duplicates: 0, checkpoint: null };
       }
     }
@@ -322,8 +323,12 @@ export function createHandler(deps: PrimeDeps) {
         await comms.stop().catch(() => {});
         await scheduleNext(cause).catch((e2: unknown) => report({ kind: "retry_schedule_failed", cause, error: String(e2) }));
       } else {
-        // A bug: the queue's maxReceiveCount bounds the retries.
-        await wakeIfReleased().catch((e2: unknown) => console.error(JSON.stringify({ kind: "wake-failed", error: String(e2) })));
+        // A bug: the queue's maxReceiveCount bounds the retries. If even the
+        // self-wake fails, fall back to Com's delayed wake, or nothing would wake us.
+        await wakeIfReleased().catch(async (e2: unknown) => {
+          report({ kind: "wake-failed", error: String(e2) });
+          await scheduleNext("lambda").catch((e3: unknown) => report({ kind: "retry_schedule_failed", cause: "lambda", error: String(e3) }));
+        });
       }
       throw e;
     } finally {

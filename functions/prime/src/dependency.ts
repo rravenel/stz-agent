@@ -19,12 +19,34 @@ export function dependencyOf(e: unknown): FailureCause | null {
   return e instanceof DependencyError ? e.dependency : null;
 }
 
-/** Run `f`; rethrow any failure tagged with `dependency` (an already-tagged one keeps its tag). */
+interface SdkError {
+  name?: unknown;
+  $metadata?: { httpStatusCode?: unknown };
+}
+const TRANSIENT_NAMES = new Set([
+  "SlowDown", "ServiceUnavailable", "InternalError", "RequestTimeout", "RequestTimeTooSkewed",
+  "ThrottlingException", "TooManyRequestsException", "Throttling", "TimeoutError", "AbortError",
+]);
+
+/**
+ * Does this look like the service is down or overloaded (worth waiting for),
+ * rather than a bug or bad config (AccessDenied, NoSuchBucket, validation)?
+ * 5xx, 429, throttling, timeouts, and errors with no HTTP response at all.
+ */
+export function isTransient(e: unknown): boolean {
+  const err = (e ?? {}) as SdkError;
+  const status = err.$metadata?.httpStatusCode;
+  if (typeof status === "number") return status >= 500 || status === 429 || TRANSIENT_NAMES.has(String(err.name));
+  return true; // no response: network, DNS, connection reset
+}
+
+/** Run `f`; tag a transient failure with `dependency` (an already-tagged one keeps its tag). Others pass through. */
 export async function tagged<T>(dependency: FailureCause, f: () => Promise<T>): Promise<T> {
   try {
     return await f();
   } catch (e) {
-    throw e instanceof DependencyError ? e : new DependencyError(dependency, e);
+    if (e instanceof DependencyError || !isTransient(e)) throw e;
+    throw new DependencyError(dependency, e);
   }
 }
 

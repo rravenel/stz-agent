@@ -127,3 +127,37 @@ function bindAll(c: Comms): Comms {
     stop: c.stop.bind(c),
   };
 }
+
+test("isTransient: 5xx, throttling and no-response failures back off; AccessDenied and NoSuchBucket don't", async () => {
+  const { isTransient } = await import("./dependency.ts");
+  const sdk = (name: string, httpStatusCode: number) => Object.assign(new Error(name), { name, $metadata: { httpStatusCode } });
+  assert.equal(isTransient(sdk("SlowDown", 503)), true);
+  assert.equal(isTransient(sdk("InternalError", 500)), true);
+  assert.equal(isTransient(sdk("TooManyRequestsException", 429)), true);
+  assert.equal(isTransient(new TypeError("fetch failed")), true);
+  assert.equal(isTransient(sdk("AccessDenied", 403)), false);
+  assert.equal(isTransient(sdk("NoSuchBucket", 404)), false);
+});
+
+test("a retry wake for another cause also checks S3 first, and keeps its cause", async () => {
+  const { w, scheduled, commsMade } = world({ on: true });
+  const r = await w.handler({ ...retry(1), cause: "lambda" }, {});
+  assert.equal(r.exit, "retry_wait");
+  assert.equal(commsMade(), 0);
+  assert.equal(scheduled[0]!.wake.cause, "lambda");
+});
+
+test("a bug whose self-wake also fails falls back to Com's delayed wake", async () => {
+  const scheduled: WakeAfterBody[] = [];
+  const w = new World({
+    wrapComms: (c) => ({ ...bindAll(c), stop: async () => (await c.stop(), { released: 1 }) }),
+    deps: {
+      adapter: { provider: "mock", toRequest: () => { throw new Error("bug"); }, fromResponse: () => ({ content: [], stop: "end_turn" }) },
+      scheduleRetry: async (b) => void scheduled.push(b),
+      selfWake: async () => { throw Object.assign(new Error("Rate exceeded"), { name: "TooManyRequestsException", $metadata: { httpStatusCode: 429 } }); },
+    },
+  });
+  w.say("hi", "u1");
+  await assert.rejects(w.run(), /bug/);
+  assert.deepEqual(scheduled.map((s) => [s.delay_s, s.wake.cause]), [[15, "lambda"]]);
+});
