@@ -161,3 +161,18 @@ test("a bug whose self-wake also fails falls back to Com's delayed wake", async 
   await assert.rejects(w.run(), /bug/);
   assert.deepEqual(scheduled.map((s) => [s.delay_s, s.wake.cause]), [[15, "lambda"]]);
 });
+
+test("a 4xx from S3 (AccessDenied) is a bug, not an outage: immediate self-wake, nothing scheduled", async () => {
+  const scheduled: WakeAfterBody[] = [];
+  const selfWakes: string[] = [];
+  const denied = () => Promise.reject(Object.assign(new Error("Access Denied"), { name: "AccessDenied", $metadata: { httpStatusCode: 403 } }));
+  const w = new World({
+    wrapStore: (s) => ({ get: (k) => s.get(k), list: (p) => s.list(p), put: (k, b) => (k.includes("state.json") ? denied() : s.put(k, b)), putIfAbsent: (k, b) => s.putIfAbsent(k, b), delete: (k) => s.delete(k) }),
+    wrapComms: (c) => ({ ...bindAll(c), stop: async () => (await c.stop(), { released: 1 }) }),
+    deps: { scheduleRetry: async (b) => void scheduled.push(b), selfWake: async (e) => void selfWakes.push(e.reason) },
+  });
+  w.say("hi", "u1");
+  await assert.rejects(w.run(), /Access Denied/);
+  assert.deepEqual(scheduled, []);
+  assert.deepEqual(selfWakes, ["continue"]);
+});

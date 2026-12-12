@@ -70,7 +70,11 @@ test("outage: time spent in the outage doesn't count against the turn's timeout"
   let clock = 0;
   fake.onPost = (id) => {
     fake.eventStatuses = [503];
-    fake.pages = [{ events: [ev(5, "user.message", { msg_id: id, body: { text: "hi" } }), ev(6, "model.response", { body: { content: [text] } })], next_after: 6, more: false }];
+    // The turn ends only on the GET after recovery, so the deadline is checked after the outage.
+    fake.pages = [
+      { events: [ev(5, "user.message", { msg_id: id, body: { text: "hi" } })], next_after: 5, more: false },
+      { events: [ev(6, "model.response", { body: { content: [text] } })], next_after: 6, more: false },
+    ];
   };
   const r = await runTurn(s.api, "hi", { print: s.print, sleep: s.sleep, after: 4, now: () => clock, timeoutMs: 1000, waitOrEnter: async (ms) => void (clock += ms) });
   assert.deepEqual(r, { after: 6, ended: "end_turn" });

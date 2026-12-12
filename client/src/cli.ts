@@ -49,8 +49,10 @@ async function main(): Promise<void> {
       // Enter checks now. The timer is a normal (ref'd) one, so a closed stdin can't let the process exit mid-wait.
       const waitOrEnter = (ms: number) => {
         const ac = new AbortController();
-        const timer = new Promise<void>((r) => setTimeout(() => (ac.abort(), r()), ms));
-        return Promise.race([rl.question("", { signal: ac.signal }).then(() => ac.abort(), () => {}), timer]);
+        let t: ReturnType<typeof setTimeout> | undefined;
+        const timer = new Promise<void>((r) => (t = setTimeout(() => (ac.abort(), r()), ms)));
+        const enter = rl.question("", { signal: ac.signal }).then(() => ac.abort(), () => {});
+        return Promise.race([enter, timer]).finally(() => clearTimeout(t)); // Enter: don't hold the process open
       };
       const r = await runTurn(api, line, { print: (l) => console.log(l), after, tty, waitOrEnter });
       after = r.after;
